@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import logging
 import subprocess
+import time
 from pathlib import Path
 from collections import deque
 import chess
@@ -279,8 +280,8 @@ def freeze_all_but_last_blocks(model, num_blocks_to_train=4):
         param.requires_grad = False
 
 
-def train_epoch(model, dataloader, optimizer, device, all_moves_vocab):
-    """Train for one epoch."""
+def train_epoch(model, dataloader, optimizer, device, all_moves_vocab, bf16=False):
+    """Train for one epoch. bf16: autocast forward + loss to bfloat16 (weights and AdamW stay fp32)."""
     model.train()
     total_policy_loss = 0.0
     total_value_loss = 0.0
@@ -297,14 +298,16 @@ def train_epoch(model, dataloader, optimizer, device, all_moves_vocab):
 
         optimizer.zero_grad()
 
-        # Forward pass: model expects (B, 64, features)
-        move_logits, value_logits, _ = model(input_tokens, self_elo, oppo_elo)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+            # Forward pass: model expects (B, 64, features)
+            move_logits, value_logits, _ = model(input_tokens, self_elo, oppo_elo)
 
+        # Losses in fp32 (logits cast up when bf16)
         # Policy loss: (B, 4352) logits vs (B,) target indices
-        policy_loss = nn.CrossEntropyLoss()(move_logits, move_idx)
+        policy_loss = nn.CrossEntropyLoss()(move_logits.float(), move_idx)
 
         # Value loss: (B, 3) logits vs (B,) target indices
-        value_loss = nn.CrossEntropyLoss()(value_logits, result)
+        value_loss = nn.CrossEntropyLoss()(value_logits.float(), result)
 
         # Combined loss
         loss = policy_loss + 0.1 * value_loss
@@ -320,7 +323,7 @@ def train_epoch(model, dataloader, optimizer, device, all_moves_vocab):
     return avg_policy_loss, avg_value_loss
 
 
-def eval_epoch(model, dataloader, device):
+def eval_epoch(model, dataloader, device, bf16=False):
     """Evaluate policy accuracy on validation set."""
     model.eval()
     correct = 0
@@ -333,7 +336,8 @@ def eval_epoch(model, dataloader, device):
             self_elo = batch["self_elo"].to(device)
             oppo_elo = batch["oppo_elo"].to(device)
 
-            move_logits, _, _ = model(input_tokens, self_elo, oppo_elo)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+                move_logits, _, _ = model(input_tokens, self_elo, oppo_elo)
 
             preds = move_logits.argmax(dim=-1)
             correct += (preds == move_idx).sum().item()
@@ -370,6 +374,13 @@ def main():
                         help="Exclude this fraction of games (by stable hash) from training, "
                              "reserving them for eval_moves.py (matching --holdout-seed)")
     parser.add_argument("--holdout-seed", type=int, default=42)
+    # Speed only (off by default). Measured on maia3-23m, B=128, all blocks, synthetic data: fp32 901, --bf16 1,427,
+    # --bf16 --compile 3,013 samples/s (llmc-lab plan/2026-12-27_torch-compile-windows.md).
+    parser.add_argument("--bf16", action="store_true",
+                        help="bfloat16 autocast for forward + loss (CUDA); weights, optimizer and checkpoint stay fp32")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (needs Triton; Windows: triton-windows==3.6.0.post26 for torch 2.11). "
+                             "~1 min of compiling at the start; drops the last incomplete training batch of each epoch")
     parser.add_argument("--keep-recent", type=int, default=0,
                         help="Temporal filter: keep only the newest N games (0 = all). "
                              "File is reverse-chronological (index 0 = newest).")
@@ -451,7 +462,8 @@ def main():
     logger.info(f"Game-level split: {len(game_ids) - n_val_games} train / "
                 f"{n_val_games} val games")
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
+    # With --compile the smaller last batch would cost a second compile (~74 s): drop it (< 1 batch per epoch, reshuffled).
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, drop_last=args.compile)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
 
     # Freeze strategy (D3: configurable, was hardcoded to 2).
@@ -462,6 +474,12 @@ def main():
     freeze_all_but_last_blocks(model, num_blocks_to_train=n_train)
     logger.info(f"Training last {n_train}/{total_blocks} transformer blocks"
                 f"{' (full fine-tune)' if n_train >= total_blocks else ''}")
+
+    if args.compile:
+        model.compile()  # in place: state_dict keys, and so checkpoints, are unchanged
+    if args.bf16 and device.type != "cuda":
+        logger.warning("--bf16 is for CUDA; ignored on %s", device)
+        args.bf16 = False
 
     # Optimizer
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
@@ -484,12 +502,15 @@ def main():
     best_val_acc = 0.0
     epochs_since_improve = 0
     for epoch in range(args.epochs):
-        train_policy_loss, train_value_loss = train_epoch(model, train_loader, optimizer, device, all_moves_dict)
-        val_acc = eval_epoch(model, val_loader, device)
+        t_epoch = time.time()
+        train_policy_loss, train_value_loss = train_epoch(model, train_loader, optimizer, device, all_moves_dict,
+                                                          bf16=args.bf16)
+        val_acc = eval_epoch(model, val_loader, device, bf16=args.bf16)
+        epoch_s = time.time() - t_epoch
 
         logger.info(f"Epoch {epoch + 1}/{args.epochs} | "
                     f"Train policy loss: {train_policy_loss:.4f}, value loss: {train_value_loss:.4f} | "
-                    f"Val accuracy: {val_acc:.4f}")
+                    f"Val accuracy: {val_acc:.4f} | {epoch_s:.0f} s")
 
         if val_size == 0 or val_acc > best_val_acc:
             best_val_acc = val_acc
@@ -505,6 +526,8 @@ def main():
                 "player_only": not args.all_positions,
                 "epochs": args.epochs,
                 "lr": args.lr,
+                "bf16": args.bf16,
+                "compile": args.compile,
                 # Provenance (so a checkpoint records exactly what produced it)
                 "train_git_sha": _git_sha(),
                 "pgn_sha256": pgn_sha,
